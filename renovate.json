@@ -1,0 +1,30 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "minimumReleaseAge": "7 days",
+  "internalChecksFilter": "strict",
+  "automerge": false,
+  "dependencyDashboardApproval": true,
+  "vulnerabilityAlerts": {
+    "minimumReleaseAge": "7 days",
+    "vulnerabilityFixStrategy": "lowest"
+  },
+  "packageRules": [
+    {
+      "description": "Only open regular update PRs for major updates",
+      "matchJsonata": [
+        "$not($exists(vulnerabilityFixVersion)) and $exists(updateType) and updateType != 'major'"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Only open vulnerability fix PRs for patch updates",
+      "matchJsonata": [
+        "$exists(vulnerabilityFixVersion) and $exists(updateType) and updateType != 'patch'"
+      ],
+      "enabled": false
+    }
+  ]
+}
