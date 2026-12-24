@@ -1,0 +1,13 @@
+- id: markdown-display-wrap
+  name: Check Markdown display width
+  entry: tools/pre_commit_hook.py check
+  language: unsupported_script
+  minimum_pre_commit_version: '4.4.0'
+  files: '(?i)\.(md|markdown)$'
+
+- id: markdown-display-wrap-fix
+  name: Reflow Markdown by display width
+  entry: tools/pre_commit_hook.py fix
+  language: unsupported_script
+  minimum_pre_commit_version: '4.4.0'
+  files: '(?i)\.(md|markdown)$'
