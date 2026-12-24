@@ -1,0 +1,106 @@
+import unittest
+
+from markdown_display_wrap import Config, check, format_text
+
+
+class FormatterTests(unittest.TestCase):
+  def test_korean_reflow_uses_display_width_and_keeps_words(self) -> None:
+    source = "이 도구는 한국어 문장을 표시 폭에 맞춰 줄바꿈합니다.\n"
+    config = Config(width=32)
+    result = format_text(source, config=config)
+    self.assertTrue(result.validated)
+    self.assertEqual(
+      result.text, "이 도구는 한국어 문장을 표시\n폭에 맞춰 줄바꿈합니다.\n"
+    )
+    self.assertEqual(check(result.text, config=config), ())
+    repeated = format_text(result.text, config=config)
+    self.assertFalse(repeated.changed)
+    self.assertEqual(repeated.text, result.text)
+
+  def test_reflows_existing_softbreaks_in_overlong_paragraphs(self) -> None:
+    source = "one\nshort line\n\nalpha\nbeta gamma delta epsilon\n"
+    result = format_text(source, config=Config(width=14))
+    self.assertTrue(result.validated)
+    self.assertEqual(
+      result.text, "one\nshort line\n\nalpha beta\ngamma delta\nepsilon\n"
+    )
+
+  def test_preserves_front_matter_excluded_blocks_and_missing_final_lf(
+    self,
+  ) -> None:
+    prefix = (
+      "\ufeff---\ntitle: an intentionally long front matter line\n---\n\n"
+      "# an intentionally long heading\n\n"
+      "- an intentionally long list item\n\n"
+      "> an intentionally long quote\n\n"
+      "```text\nintentionally  spaced code\n```\n\n"
+    )
+    result = format_text(
+      prefix + "alpha beta gamma delta", config=Config(width=12)
+    )
+    self.assertTrue(result.validated)
+    self.assertEqual(result.text, prefix + "alpha beta\ngamma delta")
+
+  def test_protects_inline_whitespace_and_hardbreaks(self) -> None:
+    source = (
+      "alpha  beta gamma **strong words** and `code  here`  \n"
+      'delta epsilon link [link label](https://example.org/ "two words")\\\n'
+      "one two three four five\n"
+    )
+    result = format_text(source, config=Config(width=35))
+    self.assertTrue(result.validated)
+    self.assertTrue(result.changed)
+    self.assertIn("alpha  beta", result.text)
+    self.assertIn("**strong words**", result.text)
+    self.assertIn("`code  here`  \n", result.text)
+    self.assertIn(
+      '[link label](https://example.org/ "two words")\\\n', result.text
+    )
+
+  def test_preserves_unspaced_cjk_softbreaks(self) -> None:
+    source = "日本語\n中国語 あいう えお\n"
+    result = format_text(source, config=Config(width=9))
+    self.assertTrue(result.validated)
+    self.assertEqual(result.text, "日本語\n中国語\nあいう\nえお\n")
+
+  def test_isolates_an_overlong_url(self) -> None:
+    url = "https://example.org/" + "a" * 50
+    source = f"ordinary prose {url} further prose\n"
+    result = format_text(source, config=Config(width=20))
+    self.assertTrue(result.validated)
+    self.assertEqual(result.text, f"ordinary prose\n{url}\nfurther prose\n")
+    self.assertEqual(check(result.text, config=Config(width=20)), ())
+    (diagnostic,) = check(result.text, config=Config(width=20, strict=True))
+    self.assertEqual(diagnostic.code, "MDW006")
+
+  def test_unbreakable_link_particle_pair_remains_excess_and_stable(
+    self,
+  ) -> None:
+    link = "[제품 요구사항](https://example.org/" + "a" * 55 + ")을"
+    config = Config(width=30)
+    result = format_text(f"문서는 {link} 참고 자료로 씁니다.\n", config=config)
+    self.assertTrue(result.validated)
+    self.assertEqual(result.text, f"문서는\n{link}\n참고 자료로 씁니다.\n")
+    (diagnostic,) = result.diagnostics
+    self.assertEqual((diagnostic.code, diagnostic.line), ("MDW003", 2))
+    self.assertFalse(format_text(result.text, config=config).changed)
+
+  def test_rejects_the_entire_edit_if_reflow_creates_a_list(self) -> None:
+    source = "one two three four\n\nalpha beta 1. gamma delta\n"
+    result = format_text(source, config=Config(width=10))
+    self.assertFalse(result.validated)
+    self.assertFalse(result.changed)
+    self.assertEqual(result.text, source)
+    self.assertEqual(result.diagnostics[0].code, "MDW004")
+
+  def test_leaves_multiline_protected_inline_and_tabbed_paragraphs(
+    self,
+  ) -> None:
+    source = "alpha beta `a\nb` gamma delta\n\none\ttwo three four\n"
+    result = format_text(source, config=Config(width=10))
+    self.assertTrue(result.validated)
+    self.assertEqual(result.text, source)
+    self.assertTrue(result.diagnostics)
+    self.assertEqual(
+      {diagnostic.code for diagnostic in result.diagnostics}, {"MDW003"}
+    )

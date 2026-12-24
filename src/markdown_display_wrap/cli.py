@@ -1,14 +1,19 @@
-"""Command-line entry point for the Markdown display-width checker."""
+"""Command-line entry point for checking and reflowing Markdown."""
 
 from __future__ import annotations
 
 import argparse
+import os
+import stat
 import sys
+import tempfile
 import unicodedata
+from difflib import unified_diff
 from importlib.metadata import version
 from pathlib import Path
 
-from .checker import Config, check
+from .checker import Config, Diagnostic, check
+from .formatter import format_text
 
 
 def _positive_int(value: str) -> int:
@@ -18,15 +23,82 @@ def _positive_int(value: str) -> int:
   return number
 
 
-def _read(path: str) -> str:
+def _read(path: str) -> tuple[str, os.stat_result | None]:
   if path == "-":
-    data = sys.stdin.buffer.read()
-  else:
-    file = Path(path)
-    if file.is_symlink() or not file.is_file():
-      raise ValueError("expected a regular file")
-    data = file.read_bytes()
-  return data.decode("utf-8")
+    return sys.stdin.buffer.read().decode("utf-8"), None
+  file = Path(path)
+  info = file.stat(follow_symlinks=False)
+  if not stat.S_ISREG(info.st_mode):
+    raise ValueError("expected a regular file")
+  return file.read_bytes().decode("utf-8"), info
+
+
+def _file_version(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+  return (
+    info.st_dev,
+    info.st_ino,
+    info.st_mode,
+    info.st_size,
+    info.st_mtime_ns,
+    info.st_ctime_ns,
+  )
+
+
+def _replace_file(path: Path, text: str, original: os.stat_result) -> None:
+  temporary: Path | None = None
+  try:
+    with tempfile.NamedTemporaryFile(
+      prefix=".markdown-display-wrap-", dir=path.parent, delete=False
+    ) as stream:
+      temporary = Path(stream.name)
+      stream.write(text.encode("utf-8"))
+    temporary.chmod(stat.S_IMODE(original.st_mode))
+    if _file_version(path.stat(follow_symlinks=False)) != _file_version(
+      original
+    ):
+      raise ValueError("file changed while being formatted")
+    os.replace(temporary, path)
+    temporary = None
+  finally:
+    if temporary is not None:
+      temporary.unlink(missing_ok=True)
+
+
+def _diff_lines(text: str) -> list[str]:
+  *lines, last = text.split("\n")
+  return [line + "\n" for line in lines] + ([last] if last else [])
+
+
+def _print_diff(original: str, candidate: str, name: str) -> None:
+  for line in unified_diff(
+    _diff_lines(original), _diff_lines(candidate), name, name
+  ):
+    sys.stdout.write(line)
+    if not line.endswith("\n"):
+      sys.stdout.write("\n\\ No newline at end of file\n")
+
+
+def _report(diagnostic: Diagnostic, name: str, *, fix: bool) -> None:
+  print(
+    f"{name}:{diagnostic.line}:{diagnostic.column}: "
+    f"{diagnostic.code} {diagnostic.message}",
+    file=sys.stderr if fix else sys.stdout,
+  )
+
+
+def _add_common_arguments(command: argparse.ArgumentParser) -> None:
+  command.add_argument(
+    "paths", nargs="+", help="Markdown files or - for stdin"
+  )
+  command.add_argument("--width", type=_positive_int, default=80)
+  command.add_argument("--tab-width", type=_positive_int, default=4)
+  command.add_argument(
+    "--ambiguous-width", type=int, choices=(1, 2), default=1
+  )
+  command.add_argument(
+    "--strict", action="store_true", help="report isolated URL overflow"
+  )
+  command.add_argument("--stdin-filename", default="<stdin>")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,19 +112,16 @@ def main(argv: list[str] | None = None) -> int:
     ),
   )
   commands = parser.add_subparsers(dest="command", required=True)
-  command = commands.add_parser("check", help="check top-level LF paragraphs")
-  command.add_argument(
-    "paths", nargs="+", help="Markdown files or - for stdin"
+  _add_common_arguments(
+    commands.add_parser("check", help="check top-level LF paragraphs")
   )
-  command.add_argument("--width", type=_positive_int, default=80)
-  command.add_argument("--tab-width", type=_positive_int, default=4)
-  command.add_argument(
-    "--ambiguous-width", type=int, choices=(1, 2), default=1
+  fix = commands.add_parser(
+    "fix", help="reflow overlong top-level LF paragraphs"
   )
-  command.add_argument(
-    "--strict", action="store_true", help="report isolated URL overflow"
+  _add_common_arguments(fix)
+  fix.add_argument(
+    "--diff", action="store_true", help="show changes without writing files"
   )
-  command.add_argument("--stdin-filename", default="<stdin>")
   args = parser.parse_args(argv)
 
   config = Config(
@@ -62,19 +131,31 @@ def main(argv: list[str] | None = None) -> int:
     strict=args.strict,
   )
   status = 0
+  is_fix = args.command == "fix"
+  show_diff = is_fix and args.diff
   for path in sorted(set(args.paths)):
     name = args.stdin_filename if path == "-" else path
     try:
-      diagnostics = check(_read(path), config=config)
+      original, info = _read(path)
+      if is_fix:
+        result = format_text(original, config=config)
+        diagnostics = result.diagnostics
+        if show_diff:
+          if result.changed:
+            _print_diff(original, result.text, name)
+            status = max(status, 1)
+        elif info is None:
+          sys.stdout.buffer.write(result.text.encode("utf-8"))
+        elif result.changed:
+          _replace_file(Path(path), result.text, info)
+      else:
+        diagnostics = check(original, config=config)
     except (OSError, ValueError) as error:
       print(f"{name}: {error}", file=sys.stderr)
       status = 2
       continue
     for diagnostic in diagnostics:
-      print(
-        f"{name}:{diagnostic.line}:{diagnostic.column}: "
-        f"{diagnostic.code} {diagnostic.message}"
-      )
+      _report(diagnostic, name, fix=is_fix)
     if diagnostics:
       status = max(status, 1)
   return status

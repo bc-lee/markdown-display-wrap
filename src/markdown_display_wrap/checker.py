@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from itertools import accumulate
 
 from marko import Markdown
-from marko.block import Paragraph
+from marko.block import Document, Paragraph
 from marko.inline import AutoLink, Image, Link
 
 from .width import UnsupportedCharacter, display_width
@@ -36,6 +36,9 @@ class Config:
     )
 
 
+_DEFAULT_CONFIG = Config()
+
+
 @dataclass(frozen=True)
 class Diagnostic:
   line: int
@@ -44,6 +47,22 @@ class Diagnostic:
   message: str
   width: int | None
   limit: int
+
+
+@dataclass(frozen=True)
+class _ParsedMarkdown:
+  source: str
+  first_line_offset: int
+  lines: list[str]
+  line_starts: list[int]
+  markdown: Markdown
+  document: Document
+
+  def paragraph_lines(self, paragraph: Paragraph) -> range:
+    start, end = _paragraph_span(paragraph, self.source)
+    first = bisect_right(self.line_starts, start) - 1
+    stop = bisect_left(self.line_starts, end)
+    return range(first, stop)
 
 
 def _skip_front_matter(source: str) -> tuple[str, int]:
@@ -95,28 +114,41 @@ def _isolated_url_overflow(
   )
 
 
-def check(text: str, *, config: Config = Config()) -> tuple[Diagnostic, ...]:
-  """Return diagnostics for UTF-8-decoded Markdown with LF line endings."""
+def _parse(text: str) -> _ParsedMarkdown:
   if "\r" in text:
     raise ValueError("expected LF line endings")
   source, first_line_offset = _skip_front_matter(text.removeprefix("\ufeff"))
   lines = source.split("\n")
   line_starts = list(accumulate((len(line) + 1 for line in lines), initial=0))
-  document = Markdown(extensions=["gfm", "footnote"]).parse(source)
+  markdown = Markdown(extensions=["gfm", "footnote"])
+  return _ParsedMarkdown(
+    source,
+    first_line_offset,
+    lines,
+    line_starts,
+    markdown,
+    markdown.parse(source),
+  )
+
+
+def _paragraph_span(paragraph: Paragraph, source: str) -> Span:
+  span = paragraph.source_span
+  if span is None or not 0 <= span[0] < span[1] <= len(source):
+    raise ValueError("Marko paragraph has no usable source span")
+  return span
+
+
+def _check_document(
+  parsed: _ParsedMarkdown, config: Config
+) -> tuple[Diagnostic, ...]:
   diagnostics: list[Diagnostic] = []
-  for paragraph in document.children:
+  for paragraph in parsed.document.children:
     if not isinstance(paragraph, Paragraph):
       continue
-    span = paragraph.source_span
-    if span is None or not 0 <= span[0] < span[1] <= len(source):
-      raise ValueError("Marko paragraph has no usable source span")
-    start, end = span
-    first = bisect_right(line_starts, start) - 1
-    stop = bisect_left(line_starts, end)
     atoms = _url_atoms(paragraph)
-    for index in range(first, stop):
-      line = lines[index]
-      line_number = first_line_offset + index + 1
+    for index in parsed.paragraph_lines(paragraph):
+      line = parsed.lines[index]
+      line_number = parsed.first_line_offset + index + 1
       try:
         width = config._measure(line)
       except UnsupportedCharacter as error:
@@ -134,7 +166,7 @@ def check(text: str, *, config: Config = Config()) -> tuple[Diagnostic, ...]:
       if width <= config.width:
         continue
       isolated_url = _isolated_url_overflow(
-        line, line_starts[index], atoms, config
+        line, parsed.line_starts[index], atoms, config
       )
       if isolated_url and not config.strict:
         continue
@@ -150,3 +182,10 @@ def check(text: str, *, config: Config = Config()) -> tuple[Diagnostic, ...]:
         )
       )
   return tuple(diagnostics)
+
+
+def check(
+  text: str, *, config: Config = _DEFAULT_CONFIG
+) -> tuple[Diagnostic, ...]:
+  """Return diagnostics for UTF-8-decoded Markdown with LF line endings."""
+  return _check_document(_parse(text), config)
