@@ -94,3 +94,48 @@ class CheckerTests(unittest.TestCase):
         )
         (diagnostic,) = check(source, config=config)
         self.assertEqual(diagnostic.code, "MDW001")
+
+  def test_isolated_http_link_with_attached_korean_particle_warns(
+    self,
+  ) -> None:
+    # The link itself fits exactly. The attached particle adds two cells.
+    url = "https://example.org/" + "a" * 43
+    link = f"[제품 요구사항]({url})"
+    self.assertEqual(check(link), ())
+    for particle in ("을", "에게서", unicodedata.normalize("NFD", "으로")):
+      with self.subTest(particle=particle):
+        (warning,) = check(link + particle)
+        (strict,) = check(link + particle, config=Config(strict=True))
+        self.assertEqual(
+          (warning.code, warning.severity), ("MDW006", "warning")
+        )
+        self.assertEqual((strict.code, strict.severity), ("MDW006", "error"))
+        self.assertEqual(warning.width, strict.width)
+    self.assertEqual(check(link + "을")[0].width, 82)
+
+  def test_attached_particle_does_not_exempt_other_overflow(self) -> None:
+    url = "https://example.org/" + "a" * 43
+    link = f"[제품 요구사항]({url})"
+    long_label = "한" * 40
+    for source in (
+      f"본문 {link}을",
+      f"{link}을 확인합니다.",
+      f"{link} 을",
+      f"{link}을기준으로",
+      f"{link}입니다",
+      f"!{link}을",
+      f"[{long_label}]({url})을",
+      f'[제품 요구사항]({url} "{long_label}")을',
+      f"[제품 요구사항](docs/{'a' * 80})을",
+    ):
+      with self.subTest(source=source):
+        (diagnostic,) = check(source)
+        self.assertEqual(
+          (diagnostic.code, diagnostic.severity), ("MDW001", "error")
+        )
+    (reference,) = check(
+      f"[제품 요구사항][ref]을\n\n[ref]: {url}", config=Config(width=20)
+    )
+    self.assertEqual((reference.code, reference.severity), ("MDW001", "error"))
+    (padding,) = check(link + "을  ", config=Config(width=82))
+    self.assertEqual((padding.code, padding.severity), ("MDW001", "error"))

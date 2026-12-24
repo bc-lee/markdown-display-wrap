@@ -73,7 +73,7 @@ class FormatterTests(unittest.TestCase):
     (diagnostic,) = check(result.text, config=Config(width=20, strict=True))
     self.assertEqual(diagnostic.code, "MDW006")
 
-  def test_unbreakable_link_particle_pair_remains_excess_and_stable(
+  def test_unbreakable_link_particle_pair_remains_a_warning_and_stable(
     self,
   ) -> None:
     link = "[제품 요구사항](https://example.org/" + "a" * 55 + ")을"
@@ -82,8 +82,15 @@ class FormatterTests(unittest.TestCase):
     self.assertTrue(result.validated)
     self.assertEqual(result.text, f"문서는\n{link}\n참고 자료로 씁니다.\n")
     (diagnostic,) = result.diagnostics
-    self.assertEqual((diagnostic.code, diagnostic.line), ("MDW003", 2))
+    self.assertEqual(
+      (diagnostic.code, diagnostic.line, diagnostic.severity),
+      ("MDW006", 2, "warning"),
+    )
+    self.assertEqual(result.diagnostics, check(result.text, config=config))
     self.assertFalse(format_text(result.text, config=config).changed)
+    strict = format_text(result.text, config=Config(width=30, strict=True))
+    self.assertFalse(strict.changed)
+    self.assertEqual(strict.diagnostics[0].severity, "error")
 
   def test_rejects_the_entire_edit_if_reflow_creates_a_list(self) -> None:
     source = "one two three four\n\nalpha beta 1. gamma delta\n"

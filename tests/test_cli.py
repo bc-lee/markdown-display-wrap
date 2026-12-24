@@ -117,6 +117,23 @@ class CliTests(unittest.TestCase):
     self.assertEqual(result.stdout, "몇\n자\n매우긴한국어어절\n다음")
     self.assertIn("guide.md:3:1: MDW003 ", result.stderr)
 
+  def test_check_and_fix_fail_on_an_attached_particle_only_in_strict_mode(
+    self,
+  ) -> None:
+    url = "https://example.org/" + "a" * 43
+    source = f"[제품 요구사항]({url})을\n"
+    for command in ("check", "fix"):
+      with self.subTest(command=command):
+        for strict in (False, True):
+          flags = ("--strict",) if strict else ()
+          result = run_cli(command, *flags, "-", source=source)
+          messages = result.stdout if command == "check" else result.stderr
+          if command == "fix":
+            self.assertEqual(result.stdout, source)
+          self.assertEqual(result.returncode, int(strict))
+          self.assertIn("MDW006 display width 82 exceeds 80", messages)
+          self.assertEqual("warning MDW006" in messages, not strict)
+
   def test_file_replacement_rejects_a_concurrent_edit(self) -> None:
     with tempfile.TemporaryDirectory() as directory:
       file = Path(directory) / "guide.md"

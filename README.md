@@ -11,4 +11,4 @@ uv run --locked markdown-display-wrap check README.md
 uv run --locked markdown-display-wrap fix README.md
 ```
 
-Use `--diff` to preview fixes.
+Use `--diff` to preview fixes and `--strict` to fail on URL overflow.

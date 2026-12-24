@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from enum import Enum
 from itertools import accumulate
+from typing import Literal
 
 from marko import Markdown
 from marko.block import Document, Paragraph
@@ -15,6 +18,68 @@ from .width import UnsupportedCharacter, display_width
 
 Span = tuple[int, int]
 _FRONT_MATTER_END = re.compile(r"^(?:---|\.\.\.)[ \t]*(?:\n|\Z)", re.MULTILINE)
+_KOREAN_PARTICLES = frozenset(
+  [
+    "가",
+    "과",
+    "까지",
+    "께",
+    "께서",
+    "나",
+    "는",
+    "대로",
+    "도",
+    "라고",
+    "라도",
+    "랑",
+    "로",
+    "로부터",
+    "로서",
+    "로써",
+    "를",
+    "마다",
+    "마저",
+    "만",
+    "만큼",
+    "밖에",
+    "보다",
+    "부터",
+    "에",
+    "에게",
+    "에게서",
+    "에서",
+    "에서부터",
+    "와",
+    "으로",
+    "으로부터",
+    "으로서",
+    "으로써",
+    "은",
+    "을",
+    "의",
+    "이",
+    "이나",
+    "이라고",
+    "이라도",
+    "이랑",
+    "조차",
+    "처럼",
+    "하고",
+    "한테",
+    "한테서",
+  ]
+)
+
+
+class _UrlOverflow(Enum):
+  ISOLATED = "isolated URL"
+  ATTACHED_PARTICLE = "URL link with attached Korean particle"
+
+
+@dataclass(frozen=True)
+class _UrlAtom:
+  destination: Span
+  is_link: bool
 
 
 @dataclass(frozen=True)
@@ -47,6 +112,7 @@ class Diagnostic:
   message: str
   width: int | None
   limit: int
+  severity: Literal["error", "warning"] = "error"
 
 
 @dataclass(frozen=True)
@@ -75,9 +141,9 @@ def _skip_front_matter(source: str) -> tuple[str, int]:
   return source, 0
 
 
-def _url_atoms(paragraph: Paragraph) -> dict[Span, Span]:
-  """Map recognized HTTP(S) inline spans to their destination spans."""
-  atoms: dict[Span, Span] = {}
+def _url_atoms(paragraph: Paragraph) -> dict[Span, _UrlAtom]:
+  """Map recognized HTTP(S) inline spans to their destinations and kind."""
+  atoms: dict[Span, _UrlAtom] = {}
   for node in paragraph.children:
     if isinstance(node, AutoLink):
       destination = node.source_span
@@ -92,26 +158,40 @@ def _url_atoms(paragraph: Paragraph) -> dict[Span, Span]:
       and span[0] <= destination[0] < destination[1] <= span[1]
       and node.dest.lower().startswith(("https://", "http://"))
     ):
-      atoms[span] = destination
+      atoms[span] = _UrlAtom(destination, is_link=isinstance(node, Link))
   return atoms
 
 
-def _isolated_url_overflow(
-  line: str, start: int, atoms: dict[Span, Span], config: Config
-) -> bool:
+def _url_overflow(
+  line: str, start: int, atoms: dict[Span, _UrlAtom], config: Config
+) -> _UrlOverflow | None:
+  if not atoms:
+    return None
   leading = len(line) - len(line.lstrip(" \t"))
   end = len(line.rstrip(" \t"))
-  destination = atoms.get((start + leading, start + end))
-  if destination is None:
-    return False
-  url_start, url_end = destination
-  # The protected atom must already exceed the limit without trailing padding.
-  # An independently overlong label or title still counts as a violation.
-  return (
+  atom = atoms.get((start + leading, start + end))
+  kind = _UrlOverflow.ISOLATED
+  if atom is None:
+    _, closing, particle = line[leading:end].rpartition(")")
+    if (
+      not closing
+      or unicodedata.normalize("NFC", particle) not in _KOREAN_PARTICLES
+    ):
+      return None
+    atom = atoms.get((start + leading, start + end - len(particle)))
+    if atom is None or not atom.is_link:
+      return None
+    kind = _UrlOverflow.ATTACHED_PARTICLE
+  url_start, url_end = atom.destination
+  # Padding alone cannot cause the overflow. The label, title, and attached
+  # particle must fit once the URL destination is removed.
+  if (
     config._measure(line[:end]) > config.width
     and config._measure(line[: url_start - start] + line[url_end - start :])
     <= config.width
-  )
+  ):
+    return kind
+  return None
 
 
 def _parse(text: str) -> _ParsedMarkdown:
@@ -165,20 +245,24 @@ def _check_document(
         continue
       if width <= config.width:
         continue
-      isolated_url = _isolated_url_overflow(
+      url_overflow = _url_overflow(
         line, parsed.line_starts[index], atoms, config
       )
-      if isolated_url and not config.strict:
+      if url_overflow is _UrlOverflow.ISOLATED and not config.strict:
         continue
-      detail = " (isolated URL)" if isolated_url else ""
+      detail = f" ({url_overflow.value})" if url_overflow else ""
+      warning = (
+        url_overflow is _UrlOverflow.ATTACHED_PARTICLE and not config.strict
+      )
       diagnostics.append(
         Diagnostic(
           line_number,
           1,
-          "MDW006" if isolated_url else "MDW001",
+          "MDW006" if url_overflow else "MDW001",
           f"display width {width} exceeds {config.width}{detail}",
           width,
           config.width,
+          severity="warning" if warning else "error",
         )
       )
   return tuple(diagnostics)

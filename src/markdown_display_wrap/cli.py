@@ -79,9 +79,10 @@ def _print_diff(original: str, candidate: str, name: str) -> None:
 
 
 def _report(diagnostic: Diagnostic, name: str, *, fix: bool) -> None:
+  severity = "warning " if diagnostic.severity == "warning" else ""
   print(
     f"{name}:{diagnostic.line}:{diagnostic.column}: "
-    f"{diagnostic.code} {diagnostic.message}",
+    f"{severity}{diagnostic.code} {diagnostic.message}",
     file=sys.stderr if fix else sys.stdout,
   )
 
@@ -96,7 +97,9 @@ def _add_common_arguments(command: argparse.ArgumentParser) -> None:
     "--ambiguous-width", type=int, choices=(1, 2), default=1
   )
   command.add_argument(
-    "--strict", action="store_true", help="report isolated URL overflow"
+    "--strict",
+    action="store_true",
+    help="treat URL overflow exceptions as errors",
   )
   command.add_argument("--stdin-filename", default="<stdin>")
 
@@ -156,6 +159,6 @@ def main(argv: list[str] | None = None) -> int:
       continue
     for diagnostic in diagnostics:
       _report(diagnostic, name, fix=is_fix)
-    if diagnostics:
+    if any(diagnostic.severity == "error" for diagnostic in diagnostics):
       status = max(status, 1)
   return status
