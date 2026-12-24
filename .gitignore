@@ -1,0 +1,19 @@
+# IDEs
+.idea/
+.vscode/
+
+# macOS
+.DS_Store
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Development tools
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
