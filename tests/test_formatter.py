@@ -31,7 +31,6 @@ class FormatterTests(unittest.TestCase):
     prefix = (
       "\ufeff---\ntitle: an intentionally long front matter line\n---\n\n"
       "# an intentionally long heading\n\n"
-      "- an intentionally long list item\n\n"
       "> an intentionally long quote\n\n"
       "```text\nintentionally  spaced code\n```\n\n"
     )
@@ -40,6 +39,67 @@ class FormatterTests(unittest.TestCase):
     )
     self.assertTrue(result.validated)
     self.assertEqual(result.text, prefix + "alpha beta\ngamma delta")
+
+  def test_reflows_list_items_with_their_own_marker_indentation(self) -> None:
+    config = Config(width=15)
+    for marker, indent in (("- ", 2), ("+ ", 2), ("* ", 2), ("12. ", 4)):
+      with self.subTest(marker=marker):
+        result = format_text(f"{marker}alpha beta gamma delta", config=config)
+        self.assertTrue(result.validated)
+        self.assertEqual(
+          result.text, f"{marker}alpha beta\n{' ' * indent}gamma delta"
+        )
+        self.assertEqual(result.diagnostics, ())
+
+  def test_reflows_nested_lists_and_loose_item_paragraphs(self) -> None:
+    source = (
+      "12) alpha beta\n"
+      "    gamma delta epsilon\n\n"
+      "    - one two three four five\n"
+      "      six seven\n\n"
+      "    alpha beta gamma delta\n"
+      "13) next item\n\n"
+      "trailing paragraph\n"
+    )
+    config = Config(width=18)
+    result = format_text(source, config=config)
+    self.assertTrue(result.validated)
+    self.assertEqual(
+      result.text,
+      "12) alpha beta\n"
+      "    gamma delta\n"
+      "    epsilon\n\n"
+      "    - one two\n"
+      "      three four\n"
+      "      five six\n"
+      "      seven\n\n"
+      "    alpha beta\n"
+      "    gamma delta\n"
+      "13) next item\n\n"
+      "trailing paragraph\n",
+    )
+    self.assertEqual(check(result.text, config=config), ())
+    self.assertFalse(format_text(result.text, config=config).changed)
+
+  def test_reflows_task_prose_without_moving_checkbox_or_hardbreak(
+    self,
+  ) -> None:
+    result = format_text(
+      "- [x] alpha beta\x20\x20\n  gamma delta epsilon\n",
+      config=Config(width=18),
+    )
+    self.assertTrue(result.validated)
+    self.assertEqual(
+      result.text, "- [x] alpha beta\x20\x20\n  gamma delta\n  epsilon\n"
+    )
+    self.assertEqual(result.diagnostics, ())
+
+  def test_rejects_reflow_that_creates_a_nested_list(self) -> None:
+    source = "- alpha beta 1. gamma delta\n"
+    result = format_text(source, config=Config(width=12))
+    self.assertFalse(result.validated)
+    self.assertEqual(result.text, source)
+    self.assertEqual(result.diagnostics[0].code, "MDW004")
 
   def test_protects_inline_whitespace_and_hardbreaks(self) -> None:
     source = (

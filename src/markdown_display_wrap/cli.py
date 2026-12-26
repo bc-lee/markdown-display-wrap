@@ -116,10 +116,10 @@ def main(argv: list[str] | None = None) -> int:
   )
   commands = parser.add_subparsers(dest="command", required=True)
   _add_common_arguments(
-    commands.add_parser("check", help="check top-level LF paragraphs")
+    commands.add_parser("check", help="check prose in paragraphs and lists")
   )
   fix = commands.add_parser(
-    "fix", help="reflow overlong top-level LF paragraphs"
+    "fix", help="reflow overlong prose in paragraphs and lists"
   )
   _add_common_arguments(fix)
   fix.add_argument(

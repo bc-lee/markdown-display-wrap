@@ -31,10 +31,9 @@ class CheckerTests(unittest.TestCase):
     (ambiguous,) = check("·", config=Config(width=1, ambiguous_width=2))
     self.assertEqual(ambiguous.width, 2)
 
-  def test_only_top_level_paragraphs_are_checked(self) -> None:
+  def test_non_prose_blocks_and_quotes_are_skipped(self) -> None:
     blocks = (
       "# long heading line",
-      "- long list body\n  and continuation line",
       "> long quoted text",
       "\x60\x60\x60text\nlong fenced code line\n\x60\x60\x60",
       "    long indented code line",
@@ -48,6 +47,23 @@ class CheckerTests(unittest.TestCase):
     (diagnostic,) = check(source, config=Config(width=8))
     self.assertEqual(diagnostic.line, source.count("\n") + 1)
     self.assertEqual(diagnostic.width, 25)
+
+  def test_list_lines_include_markers_and_continuation_indents(self) -> None:
+    source = "- abcd\n  efgh\n\n  10. ijkl\n      mnop\n\n      qrst\n"
+    diagnostics = check(source, config=Config(width=5))
+    self.assertEqual(
+      [(item.line, item.width) for item in diagnostics],
+      [(1, 6), (2, 6), (4, 10), (5, 10), (7, 10)],
+    )
+
+  def test_isolated_list_url_uses_the_same_overflow_policy(self) -> None:
+    url = "https://example.org/" + "a" * 36
+    source = f"12) <{url}>\n"
+    self.assertEqual(check(source, config=Config(width=8)), ())
+    (strict,) = check(source, config=Config(width=8, strict=True))
+    self.assertEqual((strict.code, strict.width), ("MDW006", len(url) + 6))
+    (overflow,) = check(source, config=Config(width=3))
+    self.assertEqual(overflow.code, "MDW001")
 
   def test_front_matter_and_bom_preserve_source_line_numbers(self) -> None:
     source = (
