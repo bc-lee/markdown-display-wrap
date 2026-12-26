@@ -119,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("check", help="check prose in paragraphs and lists")
   )
   fix = commands.add_parser(
-    "fix", help="reflow overlong top-level LF paragraphs"
+    "fix", help="reflow overlong prose in paragraphs and lists"
   )
   _add_common_arguments(fix)
   fix.add_argument(

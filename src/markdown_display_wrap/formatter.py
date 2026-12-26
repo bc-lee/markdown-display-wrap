@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import unicodedata
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from copy import copy
 from dataclasses import dataclass, replace
+from itertools import accumulate
 
-from marko.block import Paragraph
+from marko.block import Document, List, ListItem, Paragraph
 from marko.element import Element
 from marko.inline import LineBreak, RawText
 
@@ -18,6 +19,7 @@ from .checker import (
   Span,
   _check_document,
   _paragraph_span,
+  _paragraphs,
   _parse,
   _ParsedMarkdown,
 )
@@ -35,10 +37,18 @@ class FormatResult:
   validated: bool
 
 
-def _can_break(source: str, offset: int, start: int, end: int) -> bool:
-  if not start < offset < end - 1:
+@dataclass(frozen=True)
+class _Edit:
+  span: Span
+  replacement: str
+
+
+def _can_break(
+  source: str, left_edge: int, right_edge: int, start: int, end: int
+) -> bool:
+  if not start < left_edge < right_edge < end:
     return False
-  left, right = source[offset - 1], source[offset + 1]
+  left, right = source[left_edge - 1], source[right_edge]
   if left.isspace() or right.isspace():
     return False
   left_category = unicodedata.category(left)
@@ -52,7 +62,7 @@ def _can_break(source: str, offset: int, start: int, end: int) -> bool:
     or right in _CLOSING_PUNCTUATION
   ):
     return False
-  if source[offset] == "\n":
+  if source[left_edge] == "\n":
     # A source newline can already be used to wrap unspaced CJK text.
     return not all(
       unicodedata.name(character, "").startswith(_CJK_NAME_PREFIXES)
@@ -62,14 +72,14 @@ def _can_break(source: str, offset: int, start: int, end: int) -> bool:
 
 
 def _breakpoints(
-  source: str, paragraph: Paragraph, start: int, end: int
-) -> set[int]:
-  points: set[int] = set()
+  source: str, paragraph: Paragraph, start: int, end: int, indent: int
+) -> dict[int, int]:
+  points: dict[int, int] = {}
   previous = start
   for child in paragraph.children:
     span = child.source_span
     if span is None or not previous <= span[0] < span[1] <= end:
-      return set()
+      return {}
     left, right = span
     previous = right
     original = source[left:right]
@@ -78,34 +88,40 @@ def _breakpoints(
       and child.children == original
       and "\n" not in original
     ):
-      points.update(
-        offset
-        for offset in range(left, right)
-        if source[offset] == " " and _can_break(source, offset, start, end)
-      )
+      for offset in range(left, right):
+        if source[offset] == " " and _can_break(
+          source, offset, offset + 1, start, end
+        ):
+          points[offset] = offset + 1
     elif isinstance(child, LineBreak) and child.soft and original == "\n":
-      if _can_break(source, left, start, end):
-        points.add(left)
+      if indent:
+        while right < end and source[right] == " ":
+          right += 1
+      if _can_break(source, left, right, start, end):
+        points[left] = right
     elif "\n" in original and not isinstance(child, LineBreak):
       # A protected inline spanning multiple physical lines is left intact.
-      return set()
+      return {}
   return points
 
 
 def _plan_paragraph(
-  source: str, paragraph: Paragraph, config: Config
-) -> dict[int, str]:
+  parsed: _ParsedMarkdown, paragraph: Paragraph, indent: int, config: Config
+) -> list[_Edit]:
+  source = parsed.source
   start, end = _paragraph_span(paragraph, source)
-  if "\t" in source[start:end]:
-    return {}
-  points = _breakpoints(source, paragraph, start, end)
+  line_start = parsed.line_starts[parsed.paragraph_lines(paragraph).start]
+  if "\t" in source[line_start:end]:
+    return []
+  points = _breakpoints(source, paragraph, start, end, indent)
   if not points:
-    return {}
+    return []
 
-  edits: dict[int, str] = {}
+  edits: list[_Edit] = []
   line_width = 0
-  atom_start = start
-  separator: int | None = None
+  atom_start = line_start
+  separator: Span | None = None
+  continuation = "\n" + " " * indent
   for offset in range(start, end + 1):
     if offset != end and offset not in points and source[offset] != "\n":
       continue
@@ -118,70 +134,102 @@ def _plan_paragraph(
         line_width = combined
         replacement = " "
       else:
-        line_width = atom_width
-        replacement = "\n"
-      if source[separator] != replacement:
-        edits[separator] = replacement
-    separator = offset if offset in points else None
-    atom_start = offset + 1
+        line_width = indent + atom_width
+        replacement = continuation
+      left, right = separator
+      if source[left:right] != replacement:
+        edits.append(_Edit(separator, replacement))
+    atom_start = points.get(offset, offset + 1)
+    separator = (offset, atom_start) if offset in points else None
   return edits
 
 
 @dataclass(frozen=True)
 class _SemanticView:
-  blocks: tuple[tuple[type[Element], Span | None], ...]
+  blocks: tuple[tuple[type[Element], Span | None, int], ...]
   protected_inlines: tuple[tuple[type[Element], Span | None], ...]
   references: dict[str, tuple[str, str]]
   html: str
 
 
 def _semantic_view(
-  parsed: _ParsedMarkdown, offsets: list[int]
+  parsed: _ParsedMarkdown, separators: list[Span]
 ) -> _SemanticView | None:
   """Treat only edited prose spaces and softbreaks as equivalent."""
-  document = copy(parsed.document)
-  children = list(parsed.document.children)
-  document.children = children
-  blocks: list[tuple[type[Element], Span | None]] = []
+  starts = [start for start, _ in separators]
+  ends = [end for _, end in separators]
+  padding = list(
+    accumulate((end - start - 1 for start, end in separators), initial=0)
+  )
+  blocks: list[tuple[type[Element], Span | None, int]] = []
   protected_inlines: list[tuple[type[Element], Span | None]] = []
-  covered: set[int] = set()
-  for index, block in enumerate(parsed.document.children):
-    blocks.append((type(block), block.source_span))
+  covered = 0
+
+  def canonical_span(span: Span | None) -> Span | None:
+    # Leave one character per edited separator when comparing source spans.
+    if span is None:
+      return None
+    start, end = span
+    return (
+      start - padding[bisect_right(ends, start)],
+      end - padding[bisect_right(ends, end)],
+    )
+
+  def normalize(block: Element, depth: int) -> Element | None:
+    nonlocal covered
+    if not isinstance(block, Document):
+      blocks.append((type(block), canonical_span(block.source_span), depth))
+    if isinstance(block, (Document, List, ListItem)):
+      container = copy(block)
+      children = []
+      for child in block.children:
+        normalized = normalize(child, depth + 1)
+        if normalized is None:
+          return None
+        children.append(normalized)
+      container.children = children
+      return container
     if not isinstance(block, Paragraph):
-      continue
+      return block
     paragraph = copy(block)
     inlines = list(block.children)
     paragraph.children = inlines
-    children[index] = paragraph
     for child_index, child in enumerate(block.children):
       span = child.source_span
       if span is None:
         protected_inlines.append((type(child), span))
         continue
       start, end = span
-      first = bisect_left(offsets, start)
-      stop = bisect_left(offsets, end)
+      first = bisect_left(starts, start)
+      stop = bisect_left(starts, end)
       if isinstance(child, RawText):
         if first != stop and (
           child.children != parsed.source[start:end]
           or any(
-            parsed.source[offset] != " " for offset in offsets[first:stop]
+            parsed.source[left:right] != " "
+            for left, right in separators[first:stop]
           )
         ):
           return None
       elif first == stop:
-        protected_inlines.append((type(child), span))
+        protected_inlines.append((type(child), canonical_span(span)))
       elif (
         isinstance(child, LineBreak)
         and child.soft
+        and stop == first + 1
+        and starts[first] == start
         and end == start + 1
         and parsed.source[start:end] == "\n"
+        and parsed.source[end : ends[first]] == " " * (ends[first] - end)
       ):
         inlines[child_index] = RawText(" ")
       else:
         return None
-      covered.update(offsets[first:stop])
-  if len(covered) != len(offsets):
+      covered += stop - first
+    return paragraph
+
+  document = normalize(parsed.document, 0)
+  if not isinstance(document, Document) or covered != len(separators):
     return None
   return _SemanticView(
     tuple(blocks),
@@ -207,22 +255,22 @@ def _remaining(diagnostics: tuple[Diagnostic, ...]) -> tuple[Diagnostic, ...]:
 def format_text(
   text: str, *, config: Config = _DEFAULT_CONFIG
 ) -> FormatResult:
-  """Reflow overlong top-level LF prose and validate the entire result."""
+  """Reflow overlong LF prose and validate the entire result."""
   before = _parse(text)
   diagnostics = _check_document(before, config)
   overflowing = {item.line for item in diagnostics if item.code == "MDW001"}
   if not overflowing:
     return FormatResult(text, diagnostics, changed=False, validated=True)
 
-  edits: dict[int, str] = {}
-  for paragraph in before.document.children:
-    if not isinstance(paragraph, Paragraph) or not any(
+  edits: list[_Edit] = []
+  for paragraph, indent in _paragraphs(before.document):
+    if not any(
       before.first_line_offset + index + 1 in overflowing
       for index in before.paragraph_lines(paragraph)
     ):
       continue
     try:
-      edits.update(_plan_paragraph(before.source, paragraph, config))
+      edits.extend(_plan_paragraph(before, paragraph, indent, config))
     except UnsupportedCharacter:
       # Check already reports the unmeasurable line.
       continue
@@ -231,18 +279,24 @@ def format_text(
       text, _remaining(diagnostics), changed=False, validated=True
     )
 
-  offsets = sorted(edits)
-  candidate_source = list(before.source)
-  for offset, replacement in edits.items():
-    candidate_source[offset] = replacement
+  candidate_source: list[str] = []
+  candidate_separators: list[Span] = []
+  cursor = shift = 0
+  for edit in edits:
+    start, end = edit.span
+    candidate_source.extend((before.source[cursor:start], edit.replacement))
+    new_start = start + shift
+    new_end = new_start + len(edit.replacement)
+    candidate_separators.append((new_start, new_end))
+    shift = new_end - end
+    cursor = end
+  candidate_source.append(before.source[cursor:])
   prefix_length = len(text) - len(before.source)
   candidate = text[:prefix_length] + "".join(candidate_source)
   after = _parse(candidate)
-  original_view = _semantic_view(before, offsets)
-  if (
-    len(before.source) != len(after.source)
-    or original_view is None
-    or original_view != _semantic_view(after, offsets)
+  original_view = _semantic_view(before, [edit.span for edit in edits])
+  if original_view is None or original_view != _semantic_view(
+    after, candidate_separators
   ):
     failed = next(item for item in diagnostics if item.code == "MDW001")
     diagnostics = (
