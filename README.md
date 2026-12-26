@@ -2,9 +2,9 @@
 
 A tool for checking and fixing Markdown display width.
 
-`check` reports overlong Markdown lines. `fix` reflows them. Both commands use
-Unicode display width (80 cells by default) and operate on top-level
-paragraphs. Input must be UTF-8 with LF line endings.
+`check` reports overlong lines in top-level paragraphs and list items.
+`fix` reflows top-level paragraphs. Both commands use Unicode display width
+(80 cells by default). Input must be UTF-8 with LF line endings.
 
 ```sh
 uv run --locked markdown-display-wrap check README.md

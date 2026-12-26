@@ -1,17 +1,19 @@
-"""Check physical LF lines belonging to top-level Markdown paragraphs."""
+"""Check physical LF lines belonging to Markdown prose."""
 
 from __future__ import annotations
 
 import re
 import unicodedata
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 from itertools import accumulate
 from typing import Literal
 
 from marko import Markdown
-from marko.block import Document, Paragraph
+from marko.block import Document, List, ListItem, Paragraph
+from marko.element import Element
 from marko.inline import AutoLink, Image, Link
 
 from .width import UnsupportedCharacter, display_width
@@ -131,6 +133,19 @@ class _ParsedMarkdown:
     return range(first, stop)
 
 
+def _paragraphs(
+  block: Element, indent: int = 0
+) -> Iterator[tuple[Paragraph, int]]:
+  if isinstance(block, Paragraph):
+    yield block, indent
+  elif isinstance(block, (Document, List, ListItem)):
+    if isinstance(block, ListItem):
+      # Marko stores the spaces required after the marker's first line.
+      indent += len(block._second_prefix)
+    for child in block.children:
+      yield from _paragraphs(child, indent)
+
+
 def _skip_front_matter(source: str) -> tuple[str, int]:
   first, lf, _ = source.partition("\n")
   if lf and first.rstrip(" \t") == "---":
@@ -163,11 +178,15 @@ def _url_atoms(paragraph: Paragraph) -> dict[Span, _UrlAtom]:
 
 
 def _url_overflow(
-  line: str, start: int, atoms: dict[Span, _UrlAtom], config: Config
+  line: str,
+  start: int,
+  prefix: int,
+  atoms: dict[Span, _UrlAtom],
+  config: Config,
 ) -> _UrlOverflow | None:
   if not atoms:
     return None
-  leading = len(line) - len(line.lstrip(" \t"))
+  leading = len(line) - len(line[prefix:].lstrip(" \t"))
   end = len(line.rstrip(" \t"))
   atom = atoms.get((start + leading, start + end))
   kind = _UrlOverflow.ISOLATED
@@ -222,9 +241,8 @@ def _check_document(
   parsed: _ParsedMarkdown, config: Config
 ) -> tuple[Diagnostic, ...]:
   diagnostics: list[Diagnostic] = []
-  for paragraph in parsed.document.children:
-    if not isinstance(paragraph, Paragraph):
-      continue
+  for paragraph, _ in _paragraphs(parsed.document):
+    start, _ = _paragraph_span(paragraph, parsed.source)
     atoms = _url_atoms(paragraph)
     for index in parsed.paragraph_lines(paragraph):
       line = parsed.lines[index]
@@ -245,8 +263,9 @@ def _check_document(
         continue
       if width <= config.width:
         continue
+      line_start = parsed.line_starts[index]
       url_overflow = _url_overflow(
-        line, parsed.line_starts[index], atoms, config
+        line, line_start, max(0, start - line_start), atoms, config
       )
       if url_overflow is _UrlOverflow.ISOLATED and not config.strict:
         continue
